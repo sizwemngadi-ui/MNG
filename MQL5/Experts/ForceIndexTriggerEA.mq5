@@ -2,12 +2,20 @@
 #property version   "1.00"
 #property strict
 
+#include <Trade/Trade.mqh>
+
 input ENUM_TIMEFRAMES   InpTimeframe         = PERIOD_CURRENT;
 input int               InpForcePeriod       = 13;
 input ENUM_MA_METHOD    InpMaMethod          = MODE_SMA;
 input ENUM_APPLIED_VOLUME InpVolumeType      = VOLUME_TICK;
 input double            InpTriggerValue      = 0.0;
 input bool              InpEnableAlerts      = true;
+input bool              InpEnableTrading     = true;
+input double            InpLotSize           = 0.10;
+input int               InpTrailingStopPoints = 300;
+input int               InpSlippagePoints    = 20;
+input long              InpMagicNumber       = 26012026;
+input bool              InpAllowMultipleSells = false;
 input color             InpLineColor         = clrTomato;
 input ENUM_LINE_STYLE   InpLineStyle         = STYLE_DOT;
 input int               InpLineWidth         = 1;
@@ -19,6 +27,7 @@ int      g_forceHandle = INVALID_HANDLE;
 datetime g_lastAlertBarTime = 0;
 string   g_monitorName = "ForceIndexMonitorLabel";
 string   g_linePrefix  = "ForceIndexTriggerLine_";
+CTrade   g_trade;
 
 ENUM_TIMEFRAMES ResolveTimeframe()
 {
@@ -109,6 +118,131 @@ void UpdateMonitor(const double currentForceValue)
    ObjectSetString(0, g_monitorName, OBJPROP_TEXT, monitorText);
 }
 
+double NormalizeLotSize(double requestedLots)
+{
+   double minLot = 0.0;
+   double maxLot = 0.0;
+   double stepLot = 0.0;
+   if(!SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN, minLot) ||
+      !SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX, maxLot) ||
+      !SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP, stepLot))
+      return 0.0;
+
+   int volumeDigits = 0;
+   double scaledStep = stepLot;
+   while(volumeDigits < 8 && MathAbs(scaledStep - MathRound(scaledStep)) > 0.00000001)
+   {
+      scaledStep *= 10.0;
+      volumeDigits++;
+   }
+
+   double lots = MathMax(minLot, MathMin(maxLot, requestedLots));
+
+   if(stepLot > 0.0)
+      lots = minLot + MathFloor((lots - minLot) / stepLot + 0.0000001) * stepLot;
+
+   return NormalizeDouble(lots, volumeDigits);
+}
+
+bool HasOpenSellPosition()
+{
+   if(!PositionSelect(_Symbol))
+      return false;
+
+   const ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+   return(type == POSITION_TYPE_SELL);
+}
+
+void OpenSellTrade()
+{
+   if(!InpEnableTrading)
+      return;
+
+   if(InpAllowMultipleSells == false && HasOpenSellPosition())
+      return;
+
+   const double lots = NormalizeLotSize(InpLotSize);
+   if(lots <= 0.0)
+   {
+      Print("Sell trade skipped: invalid lot size after normalization.");
+      return;
+   }
+
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   if(ask <= 0.0)
+   {
+      Print("Sell trade skipped: invalid ASK price.");
+      return;
+   }
+
+   double stopLoss = 0.0;
+   if(InpTrailingStopPoints > 0)
+   {
+      stopLoss = ask + InpTrailingStopPoints * _Point;
+
+      const int stopsLevel = (int)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
+      if(stopsLevel > 0)
+      {
+         const double minStopDistance = stopsLevel * _Point;
+         if((stopLoss - ask) < minStopDistance)
+            stopLoss = ask + minStopDistance;
+      }
+
+      stopLoss = NormalizeDouble(stopLoss, _Digits);
+   }
+
+   if(!g_trade.Sell(lots, _Symbol, 0.0, stopLoss, 0.0, "ForceIndex trigger sell"))
+   {
+      Print("Sell order failed. Retcode=", g_trade.ResultRetcode(), " ",
+            g_trade.ResultRetcodeDescription());
+   }
+}
+
+void ApplyTrailingStopToSell()
+{
+   if(InpTrailingStopPoints <= 0)
+      return;
+
+   if(!PositionSelect(_Symbol))
+      return;
+
+   const ENUM_POSITION_TYPE type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+   if(type != POSITION_TYPE_SELL)
+      return;
+
+   const double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
+   const double currentAsk = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   if(currentAsk <= 0.0)
+      return;
+
+   const double trailingDistance = InpTrailingStopPoints * _Point;
+   if((openPrice - currentAsk) <= trailingDistance)
+      return;
+
+   double newStopLoss = currentAsk + trailingDistance;
+   const int stopsLevel = (int)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
+   if(stopsLevel > 0)
+   {
+      const double minStopDistance = stopsLevel * _Point;
+      if((newStopLoss - currentAsk) < minStopDistance)
+         newStopLoss = currentAsk + minStopDistance;
+   }
+
+   newStopLoss = NormalizeDouble(newStopLoss, _Digits);
+
+   const double currentStopLoss = PositionGetDouble(POSITION_SL);
+   const double tp = PositionGetDouble(POSITION_TP);
+
+   if(currentStopLoss == 0.0 || newStopLoss < (currentStopLoss - _Point))
+   {
+      if(!g_trade.PositionModify(_Symbol, newStopLoss, tp))
+      {
+         Print("Trailing stop update failed. Retcode=", g_trade.ResultRetcode(), " ",
+               g_trade.ResultRetcodeDescription());
+      }
+   }
+}
+
 void CheckTriggerCrossDown()
 {
    double forceValues[];
@@ -137,6 +271,7 @@ void CheckTriggerCrossDown()
    g_lastAlertBarTime = signalBarTime;
 
    DrawSignalLine(signalBarTime);
+   OpenSellTrade();
 
    if(InpEnableAlerts)
    {
@@ -153,6 +288,9 @@ void CheckTriggerCrossDown()
 
 int OnInit()
 {
+   g_trade.SetExpertMagicNumber((ulong)InpMagicNumber);
+   g_trade.SetDeviationInPoints(InpSlippagePoints);
+
    g_forceHandle = iForce(_Symbol, ResolveTimeframe(), InpForcePeriod, InpMaMethod, InpVolumeType);
    if(g_forceHandle == INVALID_HANDLE)
    {
@@ -185,5 +323,6 @@ void OnTick()
    if(g_forceHandle == INVALID_HANDLE)
       return;
 
+   ApplyTrailingStopToSell();
    CheckTriggerCrossDown();
 }
