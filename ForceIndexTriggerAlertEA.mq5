@@ -1,6 +1,8 @@
 #property strict
-#property version   "1.00"
-#property description "Alerts when Force Index crosses upward through a trigger and draws a vertical line."
+#property version   "1.10"
+#property description "Alerts when Force Index crosses upward through a trigger, opens a buy trade, and draws a vertical line."
+
+#include <Trade/Trade.mqh>
 
 input ENUM_TIMEFRAMES      InpTimeframe          = PERIOD_CURRENT;
 input int                  InpForcePeriod        = 13;
@@ -8,6 +10,13 @@ input ENUM_MA_METHOD       InpMaMethod           = MODE_SMA;
 input ENUM_APPLIED_VOLUME  InpAppliedVolume      = VOLUME_TICK;
 input double               InpTriggerValue       = 0.0;
 input bool                 InpSendPushAlert      = false;
+input bool                 InpEnableAutoBuy      = true;
+input double               InpLotSize            = 0.10;
+input ulong                InpMagicNumber        = 610061;
+input bool                 InpOnePositionPerSymbol = true;
+input int                  InpSlippagePoints     = 20;
+input int                  InpTrailingStopPoints = 300;
+input int                  InpTrailingStepPoints = 50;
 
 input string               InpVerticalLinePrefix = "FI_Alert_";
 input color                InpLineColor          = clrLime;
@@ -26,6 +35,7 @@ bool             g_stateInitialized = false;
 ENUM_TIMEFRAMES  g_monitorTimeframe = PERIOD_CURRENT;
 string           g_tfLabel          = "";
 string           g_monitorName      = "FI_Monitor_Display";
+CTrade           g_trade;
 
 string TimeframeToString(ENUM_TIMEFRAMES tf)
 {
@@ -90,6 +100,163 @@ bool GetCurrentForceValue(double &value)
    return true;
 }
 
+double NormalizePrice(double price)
+{
+   int digits = (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS);
+   return NormalizeDouble(price, digits);
+}
+
+double GetMinStopDistancePrice()
+{
+   long stopLevelPoints = SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL);
+   if(stopLevelPoints < 0)
+      stopLevelPoints = 0;
+   return (double)stopLevelPoints * _Point;
+}
+
+bool HasOpenBuyForSymbol()
+{
+   for(int i = PositionsTotal() - 1; i >= 0; --i)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !PositionSelectByTicket(ticket))
+         continue;
+
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+      if((long)PositionGetInteger(POSITION_TYPE) != POSITION_TYPE_BUY)
+         continue;
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagicNumber)
+         continue;
+
+      return true;
+   }
+   return false;
+}
+
+bool OpenBuyTrade()
+{
+   if(InpLotSize <= 0.0)
+   {
+      Print("Buy signal ignored: InpLotSize must be greater than 0.");
+      return false;
+   }
+
+   double ask = 0.0;
+   if(!SymbolInfoDouble(_Symbol, SYMBOL_ASK, ask) || ask <= 0.0)
+   {
+      Print("Buy signal ignored: unable to read valid Ask price.");
+      return false;
+   }
+
+   double stopLoss = 0.0;
+   if(InpTrailingStopPoints > 0)
+   {
+      double minStopDistance = GetMinStopDistancePrice();
+      double rawStopLoss = ask - (InpTrailingStopPoints * _Point);
+      if((ask - rawStopLoss) < minStopDistance)
+         rawStopLoss = ask - minStopDistance;
+
+      stopLoss = NormalizePrice(rawStopLoss);
+      if(stopLoss <= 0.0 || stopLoss >= ask)
+         stopLoss = 0.0;
+   }
+
+   g_trade.SetExpertMagicNumber((long)InpMagicNumber);
+   g_trade.SetDeviationInPoints(InpSlippagePoints);
+
+   if(!g_trade.Buy(InpLotSize, _Symbol, 0.0, stopLoss, 0.0, "FI upward trigger buy"))
+   {
+      PrintFormat(
+         "Buy order failed. retcode=%I64u description=%s",
+         g_trade.ResultRetcode(),
+         g_trade.ResultRetcodeDescription()
+      );
+      return false;
+   }
+
+   PrintFormat(
+      "Buy order opened. order=%I64u lots=%.2f sl=%.5f",
+      g_trade.ResultOrder(),
+      InpLotSize,
+      stopLoss
+   );
+   return true;
+}
+
+void ExecuteBuyOnSignal()
+{
+   if(!InpEnableAutoBuy)
+      return;
+
+   if(InpOnePositionPerSymbol && HasOpenBuyForSymbol())
+   {
+      Print("Buy signal detected but skipped because an existing EA buy position is already open.");
+      return;
+   }
+
+   OpenBuyTrade();
+}
+
+void ApplyTrailingStopToBuyPositions()
+{
+   if(InpTrailingStopPoints <= 0)
+      return;
+
+   double bid = 0.0;
+   if(!SymbolInfoDouble(_Symbol, SYMBOL_BID, bid) || bid <= 0.0)
+      return;
+
+   double trailingDistance = InpTrailingStopPoints * _Point;
+   double stepDistance = (InpTrailingStepPoints > 0) ? (InpTrailingStepPoints * _Point) : _Point;
+   double minStopDistance = GetMinStopDistancePrice();
+
+   for(int i = PositionsTotal() - 1; i >= 0; --i)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0 || !PositionSelectByTicket(ticket))
+         continue;
+
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+      if((long)PositionGetInteger(POSITION_TYPE) != POSITION_TYPE_BUY)
+         continue;
+      if((ulong)PositionGetInteger(POSITION_MAGIC) != InpMagicNumber)
+         continue;
+
+      double currentSl = PositionGetDouble(POSITION_SL);
+      double currentTp = PositionGetDouble(POSITION_TP);
+
+      double desiredSl = bid - trailingDistance;
+      double highestAllowedSl = bid - minStopDistance;
+      if(desiredSl > highestAllowedSl)
+         desiredSl = highestAllowedSl;
+
+      desiredSl = NormalizePrice(desiredSl);
+      if(desiredSl <= 0.0 || desiredSl >= bid)
+         continue;
+
+      bool shouldModify = false;
+      if(currentSl <= 0.0)
+         shouldModify = true;
+      else if((desiredSl - currentSl) >= stepDistance)
+         shouldModify = true;
+
+      if(!shouldModify)
+         continue;
+
+      if(!g_trade.PositionModify(ticket, desiredSl, currentTp))
+      {
+         PrintFormat(
+            "Trailing stop update failed for position %I64u. retcode=%I64u description=%s",
+            ticket,
+            g_trade.ResultRetcode(),
+            g_trade.ResultRetcodeDescription()
+         );
+      }
+   }
+}
+
 void UpdateMonitorDisplay(double forceValue)
 {
    string relation = "AT TRIGGER";
@@ -143,6 +310,8 @@ void TriggerUpCrossAlert(double forceValue)
 
    if(InpSendPushAlert)
       SendNotification(message);
+
+   ExecuteBuyOnSignal();
 }
 
 int OnInit()
@@ -198,6 +367,8 @@ void OnTick()
       TriggerUpCrossAlert(currentForce);
 
    g_wasAboveTrigger = isAbove;
+
+   ApplyTrailingStopToBuyPositions();
 }
 
 void OnDeinit(const int reason)
